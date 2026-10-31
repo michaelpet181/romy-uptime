@@ -1,0 +1,60 @@
+name: uptime
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+    - cron: "17 9 1 * *"   # monthly keepalive (GitHub pauses idle scheduled workflows)
+  workflow_dispatch:
+permissions:
+  contents: write
+  issues: write
+concurrency: uptime
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Romy
+        id: check
+        run: |
+          down=""
+          for url in https://api.heyromy.app/health https://heyromy.app/; do
+            ok=""
+            for try in 1 2 3; do
+              code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 15 "$url" || echo 000)
+              if [ "$code" = "200" ]; then ok=1; break; fi
+              sleep 20
+            done
+            [ -n "$ok" ] || down="$down $url ($code)"
+          done
+          echo "down=$down" >> "$GITHUB_OUTPUT"
+          echo "result:${down:- all up}"
+      - name: Open or close the outage issue and email
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
+          DOWN: ${{ steps.check.outputs.down }}
+        run: |
+          open=$(gh issue list -R "$GITHUB_REPOSITORY" --label down --state open --json number -q '.[0].number' 2>/dev/null || true)
+          mail() {
+            [ -n "$RESEND_API_KEY" ] || return 0
+            jq -n --arg to "$ALERT_EMAIL" --arg s "$1" --arg t "$2" \
+              '{from:"Romy <alerts@heyromy.app>",to:$to,subject:$s,text:$t}' |
+              curl -s -o /dev/null -w "email %{http_code}\n" https://api.resend.com/emails \
+                -H "Authorization: Bearer $RESEND_API_KEY" -H "Content-Type: application/json" -d @-
+          }
+          if [ -n "$DOWN" ] && [ -z "$open" ]; then
+            gh label create down -R "$GITHUB_REPOSITORY" --color B60205 2>/dev/null || true
+            gh issue create -R "$GITHUB_REPOSITORY" --label down --title "Romy is down" --body "Not answering:$DOWN"
+            mail "Romy is down" "Not answering:$DOWN. Calls go to the Twilio voicemail fallback until it is back."
+          elif [ -z "$DOWN" ] && [ -n "$open" ]; then
+            gh issue close "$open" -R "$GITHUB_REPOSITORY" --comment "Back up."
+            mail "Romy is back up" "Romy is answering again."
+          fi
+      - name: Monthly keepalive commit
+        if: github.event.schedule == '17 9 1 * *'
+        run: |
+          date -u > .keepalive
+          git config user.name "romy-uptime"; git config user.email "actions@users.noreply.github.com"
+          git add .keepalive && git commit -m "keepalive" && git push
